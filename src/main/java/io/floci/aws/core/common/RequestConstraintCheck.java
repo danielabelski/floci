@@ -296,6 +296,8 @@ public final class RequestConstraintCheck {
             case "structure", "map" -> value.isObject();
             case "list" -> value.isArray();
             case "string" -> value.isString();
+            // Its bytes: a caller of a JSON protocol decodes the base64 text first, as the collected check takes it.
+            case "blob" -> value.isBinary();
             case "boolean" -> value.isBoolean();
             case "integer" -> value.isIntegralNumber() && JsonNodes.canConvertToInt(value);
             case "long" -> value.isIntegralNumber() && JsonNodes.canConvertToLong(value);
@@ -307,6 +309,7 @@ public final class RequestConstraintCheck {
         }
         Number size = switch (type) {
             case "string" -> value.stringValue(null).codePointCount(0, value.stringValue(null).length());
+            case "blob" -> value.binaryValue().length;
             case "integer", "long" -> JsonNodes.longValue(value);
             case "float", "double" -> JsonNodes.doubleValue(value);
             default -> value.size();
