@@ -1488,6 +1488,31 @@ class EmrClusterStorageTest {
     }
 
     @Test
+    void aCoreNodeWhoseGroupGivesItsRegionServerOtherSettingsRunsWithThemReachingThePrimaryNodesZookeeper() {
+        nodesStart(coreName, taskName);
+        ClusterStorage.Hbase primary = new ClusterStorage.Hbase(Map.of("hbase.regionserver.handler.count", "60"),
+                Map.of(), Map.of(), Map.of("clientPort", "2182"));
+        ClusterStorage.Hbase own = new ClusterStorage.Hbase(Map.of("hbase.regionserver.handler.count", "90"),
+                Map.of("logger.rs.level", "DEBUG"), Map.of(), Map.of());
+        ClusterStorage.Yarn yarn = TWO_NODES.withHbase(primary).onNodes(List.of(new ClusterStorage.Node("1-1",
+                CORE_HOST, true, null, own, null), TASK_NODE), 1, "s3://logs/j-1/containers/");
+
+        storage.hdfs("j-1", "123456789012", "us-east-1", HOST, IMAGE, "floci-network", null, () -> yarn,
+                NOT_STOPPED);
+
+        // The primary node's daemons run with its own; the core node's region server with what its group gives it,
+        // reaching ZooKeeper at the port the primary node's settings give it.
+        verify(spec).withEnv(EmrHbase.SITE_VARIABLE, EmrHbase.siteLines(EmrHbase.daemonSite(EmrHbase.site(
+                primary.site(), HOST, 2182, TWO_NODES.replication(), null, false), HOST)));
+        verify(spec).withEnv(EmrHbase.SITE_VARIABLE, EmrHbase.siteLines(EmrHbase.daemonSite(EmrHbase.site(
+                own.site(), HOST, 2182, TWO_NODES.replication(), null, false), CORE_HOST)));
+        verify(spec, times(2)).withEnv(EmrHbase.ZOOKEEPER_PORT_VARIABLE, "2182");
+        verify(spec).withEnv(EmrHbase.LOG4J2_VARIABLE, "logger.rs.level = DEBUG");
+        assertEquals(EmrClusterStorage.nodeSpec(yarn, true, own), createdLabels(coreName)
+                .get(EmrClusterStorage.NODE_SPEC_LABEL));
+    }
+
+    @Test
     void aClusterWithPhoenixRunsItsQueryServerOnThePrimaryNodeWhichStaysOffTheStepsNetwork() {
         nodesStart(coreName, taskName);
         when(awsEnv.flociEndpoint()).thenReturn("http://floci:4566");
@@ -1589,8 +1614,9 @@ class EmrClusterStorageTest {
         ClusterStorage.Hbase hbase = new ClusterStorage.Hbase(Map.of("hbase.rootdir", "s3://tables/hbase/"), Map.of(),
                 Map.of(), Map.of(), true, null);
         ClusterStorage.Yarn withHbase = TWO_NODES.withHbase(hbase);
-        runningNodes(node(coreName, "running", IMAGE, CORE_HOST, true, EmrClusterStorage.nodeSpec(withHbase, true)),
-                node(taskName, "running", IMAGE, TASK_HOST, false, EmrClusterStorage.nodeSpec(withHbase, false)));
+        runningNodes(node(coreName, "running", IMAGE, CORE_HOST, true,
+                        EmrClusterStorage.nodeSpec(withHbase, true, hbase)),
+                node(taskName, "running", IMAGE, TASK_HOST, false, EmrClusterStorage.nodeSpec(withHbase, false, null)));
 
         storage.hdfs("j-1", "123456789012", "us-east-1", HOST, IMAGE, "floci-network", null, () -> withHbase,
                 NOT_STOPPED);
@@ -1633,8 +1659,9 @@ class EmrClusterStorageTest {
 
         assertEquals(EmrClusterStorage.primarySpec(false, METASTORE, one),
                 EmrClusterStorage.primarySpec(false, METASTORE, other));
-        assertEquals(EmrClusterStorage.nodeSpec(one, true), EmrClusterStorage.nodeSpec(other, true));
-        assertEquals(EmrClusterStorage.nodeSpec(one, false), EmrClusterStorage.nodeSpec(other, false));
+        assertEquals(EmrClusterStorage.nodeSpec(one, true, one.hbase()),
+                EmrClusterStorage.nodeSpec(other, true, other.hbase()));
+        assertEquals(EmrClusterStorage.nodeSpec(one, false, null), EmrClusterStorage.nodeSpec(other, false, null));
     }
 
     @Test
@@ -1644,8 +1671,8 @@ class EmrClusterStorageTest {
         two.put("b", "2");
         ClusterStorage.Yarn yarn = new ClusterStorage.Yarn(4096, 4);
 
-        assertNotEquals(EmrClusterStorage.nodeSpec(yarn.withCoreSite(two), true),
-                EmrClusterStorage.nodeSpec(yarn.withCoreSite(Map.of("a", "1, b=2")), true));
+        assertNotEquals(EmrClusterStorage.nodeSpec(yarn.withCoreSite(two), true, null),
+                EmrClusterStorage.nodeSpec(yarn.withCoreSite(Map.of("a", "1, b=2")), true, null));
         assertNotEquals(EmrClusterStorage.primarySpec(false, null, yarn.withHadoopFolder("null")),
                 EmrClusterStorage.primarySpec(false, null, yarn));
     }
@@ -1665,10 +1692,20 @@ class EmrClusterStorageTest {
         assertNotEquals(primary, EmrClusterStorage.primarySpec(false, METASTORE, yarn));
         assertNotEquals(primary, EmrClusterStorage.primarySpec(false, null, null));
         // A core node runs HBase's region server, a task node none.
-        assertNotEquals(EmrClusterStorage.nodeSpec(yarn, true),
-                EmrClusterStorage.nodeSpec(yarn.withHbase(hbase), true));
-        assertEquals(EmrClusterStorage.nodeSpec(yarn, false), EmrClusterStorage.nodeSpec(yarn.withHbase(hbase), false));
-        assertNotEquals(EmrClusterStorage.nodeSpec(yarn, true), EmrClusterStorage.nodeSpec(yarn, false));
+        ClusterStorage.Yarn withHbase = yarn.withHbase(hbase);
+        assertNotEquals(EmrClusterStorage.nodeSpec(yarn, true, null),
+                EmrClusterStorage.nodeSpec(withHbase, true, hbase));
+        assertEquals(EmrClusterStorage.nodeSpec(yarn, false, null), EmrClusterStorage.nodeSpec(withHbase, false, null));
+        assertNotEquals(EmrClusterStorage.nodeSpec(yarn, true, null), EmrClusterStorage.nodeSpec(yarn, false, null));
+        // What its own group's configurations give its region server, and the port of the primary node's ZooKeeper,
+        // which it reaches.
+        ClusterStorage.Hbase own = new ClusterStorage.Hbase(Map.of("hbase.regionserver.handler.count", "60"), Map.of(),
+                Map.of(), Map.of(), false, null);
+        assertNotEquals(EmrClusterStorage.nodeSpec(withHbase, true, hbase),
+                EmrClusterStorage.nodeSpec(withHbase, true, own));
+        assertNotEquals(EmrClusterStorage.nodeSpec(withHbase, true, own), EmrClusterStorage.nodeSpec(
+                yarn.withHbase(new ClusterStorage.Hbase(Map.of(), Map.of(), Map.of(), Map.of("clientPort", "2182"))),
+                true, own));
         // In a namespace the steps share, no daemon of the cluster's settings runs.
         assertEquals(EmrClusterStorage.primarySpec(true, null, null),
                 EmrClusterStorage.primarySpec(true, METASTORE, yarn.withSparkHistory(true)));
@@ -3238,6 +3275,68 @@ class EmrClusterStorageTest {
         // password authenticator's files are the node's.
         verify(trinoSpec, times(2)).withName(coreWorker);
         assertTrue(removed.subList(before, removed.size()).contains(coreWorker), removed.toString());
+    }
+
+    @Test
+    void aWorkerRunsWithWhatItsNodesGroupGivesItAndStartsAgainOnceThatChanges() {
+        WorkerStubs stubs = trinoAndWorkersStart(coreName);
+        ContainerBuilder.Builder trinoSpec = stubs.trino().spec();
+        ClusterStorage.QueryEngine own = new ClusterStorage.QueryEngine(EmrTrino.ENGINE, "trinodb/trino:446", 2048,
+                Map.of(), Map.of("query.max-memory-per-node", "2GB"), Map.of(), Map.of(), Map.of(), null, Map.of(),
+                null, 4, 1024, null);
+        AtomicReference<List<ClusterStorage.Node>> nodes = new AtomicReference<>(List.of(new ClusterStorage.Node(
+                "1-1", CORE_HOST, true, null, null, own)));
+        ticking.hdfs("j-1", "123456789012", "us-east-1", HOST, IMAGE, "floci-network", trinoAlone(4, nodes::get), null,
+                NOT_STOPPED);
+        runningOn(coreWorker, hdfsName);
+        ticking.resizeQueryEngine("j-1");
+
+        // Kept while its node runs it with the same.
+        verify(trinoSpec, times(1)).withName(coreWorker);
+        ArgumentCaptor<String> configs = ArgumentCaptor.forClass(String.class);
+        verify(trinoSpec, times(2)).withEnv(eq(EmrTrino.CONFIG_VARIABLE), configs.capture());
+        String secret = secretIn(configs.getAllValues().get(0));
+        assertEquals(EmrQueryEngine.properties(EmrTrino.ENGINE.workerConfig(own.config(), HOST, secret)),
+                configs.getAllValues().get(1));
+
+        nodes.set(List.of(CORE_NODE));
+        ticking.resizeQueryEngine("j-1");
+
+        // Started again once its node runs it as the coordinator does.
+        verify(trinoSpec, times(2)).withName(coreWorker);
+        verify(trinoSpec).withEnv(EmrTrino.CONFIG_VARIABLE, EmrQueryEngine.properties(EmrTrino.ENGINE.workerConfig(
+                Map.of(), HOST, secret)));
+    }
+
+    @Test
+    void aTrinoCoordinatorStartsAgainWithItsWorkersOnceWhatItRunsWithChangesAndIsKeptOtherwise() {
+        WorkerStubs stubs = trinoAndWorkersStart(coreName);
+        ContainerBuilder.Builder trinoSpec = stubs.trino().spec();
+        String trinoName = ContainerStorageHelper.dockerName(config, "emr-j-1-trino");
+        ticking.hdfs("j-1", "123456789012", "us-east-1", HOST, IMAGE, "floci-network", trinoWithWorkers(4),
+                () -> CORE_ONLY, NOT_STOPPED);
+        // The next step finds the primary node, its coordinator and the worker running as they were.
+        when(lifecycle.probeContainer(hdfsName)).thenReturn(ContainerLiveness.RUNNING);
+        when(lifecycle.resolveContainerNetworkIp(anyString(), eq(hdfsName))).thenReturn("172.18.0.7");
+        runningOn(hdfsName, hdfsName);
+        when(docker.inspectContainerCmd(hdfsName).exec().getId()).thenReturn("c6c6c6");
+        ContainerExecStubs.completeEveryExec(docker, hdfsName, 0L, "", "");
+        runningOn(trinoName, "container:c6c6c6");
+        runningOn(coreWorker, "container:" + coreName + "-id");
+        ticking.hdfs("j-1", "123456789012", "us-east-1", HOST, IMAGE, "floci-network", trinoWithWorkers(4),
+                () -> CORE_ONLY, NOT_STOPPED);
+        verify(trinoSpec, times(1)).withName(trinoName);
+        verify(trinoSpec, times(1)).withName(coreWorker);
+
+        ticking.hdfs("j-1", "123456789012", "us-east-1", HOST, IMAGE, "floci-network",
+                new ClusterStorage.HiveMetastore("arn:aws:iam::123456789012:role/r", Map.of(),
+                        new ClusterStorage.QueryEngine(EmrTrino.ENGINE, "trinodb/trino:446", 2048, Map.of(),
+                                Map.of("query.max-memory", "4GB"), Map.of(), Map.of(), Map.of(), null, Map.of(), null,
+                                4, 1024, null)), () -> CORE_ONLY, NOT_STOPPED);
+
+        // A coordinator of another secret, which its worker then shares.
+        verify(trinoSpec, times(2)).withName(trinoName);
+        verify(trinoSpec, times(2)).withName(coreWorker);
     }
 
     @Test
@@ -5027,7 +5126,8 @@ class EmrClusterStorageTest {
 
     // A node of a cluster whose YARN is TWO_NODES's but for its nodes, as Docker lists it.
     private static Container node(String name, String state, String image, String host, boolean core) {
-        return node(name, state, image, host, core, EmrClusterStorage.nodeSpec(TWO_NODES, core));
+        return node(name, state, image, host, core,
+                EmrClusterStorage.nodeSpec(TWO_NODES, core, core ? TWO_NODES.hbase() : null));
     }
 
     // A node that runs what spec says (EmrClusterStorage.NODE_SPEC_LABEL).
